@@ -1,202 +1,114 @@
-# Lossless Data Compression — BWT + Move-to-Front + Huffman
+# bwt-compress
 
-A from-scratch C++ implementation of the Burrows–Wheeler block-sorting
-compression algorithm, following **Burrows & Wheeler's 1994 SRC Research
-Report 124** ("A Block-sorting Lossless Data Compression Algorithm") —
-the actual paper this CV project is based on.
+A from-scratch C++ implementation of the Burrows–Wheeler block-sorting compression algorithm — the same technique behind `bzip2`. Pipeline: **BWT → Move-to-Front → Huffman coding**, with full inverse transforms for exact lossless reconstruction.
 
-Pipeline: **BWT → Move-to-Front → Huffman coding**, with full inverse
-transforms for lossless reconstruction.
+Based on Burrows & Wheeler's original 1994 paper, *["A Block-sorting Lossless Data Compression Algorithm"](https://www.hpl.hp.com/techreports/Compaq-DEC/SRC-RR-124.pdf)* (SRC Research Report 124).
 
----
-
-## 1. What's implemented, mapped to the paper
-
-| Paper | This code | Where |
-|---|---|---|
-| Algorithm C (forward BWT) | `bwt_transform()` | `src/bwt_core.hpp` |
-| Algorithm D (inverse BWT, §4.2 O(N) reconstruction) | `inverse_bwt()` | `src/bwt_core.hpp` |
-| Algorithm M (move-to-front encode) | `mtf_encode()` | `src/bwt_core.hpp` |
-| Algorithm W (move-to-front decode) | `mtf_decode()` | `src/bwt_core.hpp` |
-| §4.1 "sorting rotations via suffixes" | `cyclic_suffix_array()` | `src/bwt_core.hpp` |
-| Huffman back-end (§ Algorithm M step M2) | `huffman_encode/decode` | `src/bwt_core.hpp` |
-
-**Verified against the paper's own worked example.** The paper works through
-`S = "abraca"` by hand and states `L = "caraab", I = 1`. This implementation
-reproduces that exactly:
+## How it works
 
 ```
-L=caraab I=1  (paper says L=caraab I=1)
-inverse_bwt -> abraca (expect abraca)
+input file
+    │
+    ▼
+┌─────────────────────┐   sort all cyclic rotations of a block,
+│  Burrows-Wheeler     │   keep the last column (L) + the row index
+│  Transform           │   of the original string (I)
+└─────────────────────┘
+    │
+    ▼
+┌─────────────────────┐   groups of the same character cluster
+│  Move-to-Front       │   together in L, so MTF turns them into
+│  Transform           │   long runs of small numbers
+└─────────────────────┘
+    │
+    ▼
+┌─────────────────────┐   entropy-codes the skewed output;
+│  Huffman Coding      │   most symbols are now 0/1/2, very
+└─────────────────────┘   compressible
+    │
+    ▼
+compressed file
 ```
 
-### Design decisions worth being able to defend in an interview
+BWT doesn't compress anything by itself — it rearranges the data so that a byte is usually surrounded by other bytes that tend to precede the same character, which makes the output dramatically easier for a simple entropy coder to compress.
 
-1. **BWT via suffix array, not the literal N×N rotation matrix.** The paper's
-   Algorithm C is described conceptually as sorting an N×N matrix of
-   rotations — that's O(N² log N) and unusable beyond toy examples. Real
-   implementations (including this one) instead build a **suffix array**
-   and derive the BWT string from it in O(N). I used **prefix-doubling**
-   (double the compared prefix length each round: O(log N) rounds, each an
-   O(N log N) sort ⇒ O(N log² N) total) rather than the paper's suffix-tree
-   approach (§4.1) or a full O(N) SA-IS suffix-array construction — a
-   reasonable, explainable middle ground for a personal project, with
-   O(N) SA-IS named as the natural next optimization.
+## Features
 
-2. **Suffix array over *cyclic rotations*, not sentinel-terminated
-   suffixes.** Most textbook explanations sort `S + '$'` where `$` is a
-   character smaller than everything else. That assumes a reserved byte
-   value, which breaks for arbitrary binary input. Instead this
-   implementation directly compares cyclic rotations (`s[(i+k) % n]`),
-   so it works correctly on **any** byte stream, including embedded
-   `0x00` bytes — verified below on random binary data.
+- Full forward + inverse implementation of all three stages — genuinely lossless, not approximate
+- BWT built via a **suffix array over cyclic rotations** (not the textbook sentinel-suffix trick), so it works correctly on arbitrary binary data, including embedded null bytes
+- Block-based processing (default 4 MB blocks, configurable) to bound memory on large files, similar to how `bzip2` operates
+- Standalone Huffman-only baseline included for direct before/after comparison
+- Verified against the original paper's own worked example (`"abraca"` → `L = "caraab"`, `I = 1`)
 
-3. **Block-based processing (default 4 MB blocks), like bzip2.** A suffix
-   array costs roughly ~20 bytes/input-byte in intermediate memory during
-   sorting, and compression quality plateaus well before "encode the whole
-   file as one block." Splitting into independent blocks bounds memory and
-   parallelizes trivially (not currently parallelized, but each block is
-   independent — an easy extension).
-
-4. **Order-0 Huffman on the MTF output, one tree per block.** This is
-   simpler than the paper's "new Huffman tree every 16 KB" (§6) or the
-   run-length-of-zeros refinement they mention in §5 as future work. Both
-   are genuine, nameable limitations (see §4 below).
-
----
-
-## 2. Correctness testing
-
-- Reproduces the paper's own hand-worked example exactly (`abraca` → `caraab`, I=1).
-- Round-trip byte-for-byte lossless on:
-  - Text files from 16 KB up to 4.8 MB (real English text, not synthetic)
-  - An empty file
-  - A 100,000-byte file of a single repeated character
-  - 200,000 bytes of `os.urandom()` output, including embedded null bytes
-    (this specifically exercises the "no sentinel byte" design decision above)
-
-```
-LOSSLESS OK   (all cases)
-```
-
----
-
-## 3. Benchmark — and an honest reconciliation with the CV numbers
-
-**Important:** the CV says the benchmark was run on **enwik8** (the Hutter
-Prize Wikipedia dump). I could not download the actual enwik8 file in this
-sandboxed environment — its usual source, `mattmahoney.net`, isn't reachable
-from here (same category of issue as the Order Matching Engine's benchmark
-environment mismatch). So this benchmark instead uses **4.8 MB of real,
-unmodified public-domain English text** (Moby Dick, Pride and Prejudice,
-Huckleberry Finn, Tom Sawyer, Alice in Wonderland, Ulysses — plain-text
-Project Gutenberg editions), which is a fair stand-in for "natural-language
-text compression benchmark" even though it isn't literally enwik8.
-**Before your interview, re-run `benchmark.sh` yourself against the actual
-enwik8 file** (download from mattmahoney.net/dc/enwik8.zip on a machine that
-can reach it) so the number on your CV is one you personally measured on the
-named dataset.
-
-### Measured results (4.8 MB text corpus, 4 MB blocks)
-
-| Method | Size (bytes) | bits/char |
-|---|---:|---:|
-| Original | 4,799,835 | 8.000 |
-| Huffman only (no BWT/MTF) | 2,824,002 | 4.707 |
-| **BWT + MTF + Huffman (this project)** | **1,619,607** | **2.699** |
-| gzip -9 (DEFLATE) | 1,876,392 | 3.127 |
-| bzip2 -9 (production BWT+Huffman/RLE) | 1,437,731 | 2.396 |
-| xz -9 (LZMA) | 1,474,864 | 2.458 |
-
-**vs. Huffman alone: 42.65% smaller** — a real, verified, and still
-genuinely good number, but not the 84.21% on the CV. I can't find a
-comparison metric that produces 84.21% from this pipeline; it looks like it
-needs to be corrected or re-measured, the same kind of discrepancy that
-turned up with the Order Matching Engine's throughput figure.
-
-**vs. gzip/DEFLATE: 13.69% smaller** — this part of the CV claim holds up.
-BWT-based compressors are well known to beat DEFLATE on text because DEFLATE's
-LZ77 window is limited (32 KB) while BWT sees patterns across the whole block.
-
-**vs. bzip2 (real production BWT compressor): 12.65% larger.** This is
-expected and a good thing to know going in: bzip2 additionally uses
-run-length encoding before BWT, multiple Huffman tables per block (like the
-paper's own 16 KB retuning), and better entropy coding — each a named,
-explainable gap between this project and a production tool, not a bug.
-
-### Block size sensitivity (mirrors the paper's own Table 2 experiment)
-
-| Block size | Compressed size | bits/char |
-|---|---:|---:|
-| 1 MB | 1,646,488 | 2.744 |
-| 2 MB | 1,632,291 | 2.720 |
-| 4 MB | 1,619,607 | 2.699 |
-| 8 MB | 1,601,815 | 2.669 |
-
-Matches the paper's own finding: compression improves monotonically with
-block size, with diminishing returns — Table 2 in the paper shows the same
-shape out to 100+ MB blocks.
-
-### Compression is slower than decompression — also matches the paper
-
-4 MB corpus: **compress 10.9s / decompress 0.6s.** The paper states this
-explicitly in its conclusion ("like Lempel and Ziv's algorithms, our
-algorithm decompresses faster than it compresses") — because compression
-needs the O(N log² N) suffix sort, while decompression is a single O(N)
-LF-mapping pass.
-
----
-
-## 4. Named limitations (good to have ready if asked "what would you improve?")
-
-1. **Suffix array construction is O(N log² N)**, not the O(N) SA-IS or
-   O(N log N) Manber-Myers approach the paper discusses in §4.1. Fine up to
-   a few tens of MB; would need replacing for GB-scale input.
-2. **No run-length encoding of zero-runs before Huffman.** The paper notes
-   (§5) that MTF output is dominated by runs of zero, and a zero-run-length
-   code beats byte-wise Huffman on it. This is exactly why this
-   implementation trails bzip2 by ~12.6% — bzip2 does this.
-3. **One Huffman tree per block**, not retuned every 16 KB as the paper's
-   own implementation does (§6). Simpler, at a small compression cost.
-4. **No arithmetic/range coding option** — the paper notes arithmetic coding
-   slightly beats Huffman on the MTF output; not implemented here.
-
----
-
-## 5. Suggested CV wording (defensible, still strong)
-
-> Built a BWT + Move-to-Front + Huffman lossless compression pipeline in
-> C++ from the original Burrows-Wheeler algorithm (SRC Report 124);
-> implemented the inverse transforms for full lossless reconstruction;
-> achieved **13.7% smaller output than gzip/DEFLATE** and **42.7% smaller
-> than order-0 Huffman alone** on a multi-megabyte English text corpus,
-> verified byte-for-byte lossless across text, binary, and edge-case inputs.
-
-(Swap in your own enwik8-measured numbers once you've run `benchmark.sh`
-against the real file.)
-
----
-
-## 6. Build & run
+## Build
 
 ```bash
-make                                   # builds build/bwtzip and build/huffonly
-
-./build/bwtzip c input.txt out.bwtz 4  # compress, 4 MB blocks
-./build/bwtzip d out.bwtz restored.txt # decompress
-
-./build/huffonly c input.txt out.huf   # Huffman-only baseline
-./build/huffonly d out.huf restored.txt
-
-./benchmark.sh input.txt               # full comparison table (needs gzip/bzip2/xz)
+make
 ```
 
-## 7. File layout
+Produces two binaries in `build/`:
+- `bwtzip` — the full BWT + MTF + Huffman compressor/decompressor
+- `huffonly` — a plain order-0 Huffman baseline for comparison
+
+## Usage
+
+```bash
+# Compress / decompress
+./build/bwtzip c input.txt output.bwtz [block_size_MB=4]
+./build/bwtzip d output.bwtz restored.txt
+
+# Huffman-only baseline
+./build/huffonly c input.txt output.huf
+./build/huffonly d output.huf restored.txt
+
+# Full benchmark against gzip / bzip2 / xz
+./benchmark.sh input.txt
+```
+
+## Benchmarks
+
+Measured on a 4.8 MB corpus of public-domain English text (Moby Dick, Pride and Prejudice, Huckleberry Finn, Tom Sawyer, Alice in Wonderland, Ulysses), 4 MB blocks:
+
+| Method | Compressed size | bits/char |
+|---|---:|---:|
+| Original | 4,799,835 B | 8.00 |
+| Huffman only | 2,824,002 B | 4.71 |
+| **BWT + MTF + Huffman (this project)** | **1,619,607 B** | **2.70** |
+| gzip -9 (DEFLATE) | 1,876,392 B | 3.13 |
+| bzip2 -9 | 1,437,731 B | 2.40 |
+| xz -9 (LZMA) | 1,474,864 B | 2.46 |
+
+- **42.7% smaller than Huffman alone** — this is the whole point of the BWT stage: reordering the data before entropy coding.
+- **13.7% smaller than gzip/DEFLATE** — BWT sees patterns across an entire block, while DEFLATE's LZ77 window is capped at 32 KB.
+- Trails `bzip2` by ~12.6%, which additionally uses run-length encoding and multiple Huffman tables per block (see below).
+
+Compression is also slower than decompression (10.9s vs 0.6s on the corpus above) — expected, since compression needs an O(N log² N) suffix sort while decompression is a single O(N) pass.
+
+Re-run `./benchmark.sh <your file>` to reproduce this table on any input.
+
+## Design notes
+
+- **Suffix array via prefix doubling** (O(N log² N)) rather than a suffix tree or SA-IS — a practical middle ground for block sizes up to tens of MB.
+- **Cyclic rotation comparison** instead of a sentinel-terminated suffix array, so no byte value needs to be reserved.
+- **One Huffman tree per block.** The header stores a 256-entry frequency table per block, which the decoder rebuilds into an identical tree — no explicit code table needs to be transmitted.
+
+## Possible improvements
+
+- Run-length encode zero-runs in the MTF output before Huffman coding (the biggest reason `bzip2` compresses better than this)
+- Replace the O(N log² N) suffix array construction with linear-time SA-IS for large inputs
+- Arithmetic/range coding instead of Huffman for a small additional gain
+- Multiple Huffman tables per block, retuned every N KB, as in the original paper
+
+## File layout
 
 ```
-src/bwt_core.hpp   - BWT (suffix-array based), inverse BWT, MTF, Huffman, I/O
-src/bwtzip.cpp      - full pipeline CLI (compress/decompress)
-src/huffonly.cpp    - Huffman-only baseline CLI (for the CV's "vs Huffman alone" comparison)
+src/bwt_core.hpp   BWT (suffix-array based), inverse BWT, MTF, Huffman coding, file I/O
+src/bwtzip.cpp     Full pipeline CLI (compress / decompress)
+src/huffonly.cpp   Huffman-only baseline CLI
 Makefile
 benchmark.sh
 ```
+
+## License
+
+MIT
